@@ -14,9 +14,13 @@
 
 #include "json.hpp"
 
+#include <boost/format.hpp>
+#include <boost/algorithm/string.hpp>
+
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <unordered_set>
 
 template<typename... A>
 static std::string fmtString(const std::string &format, A... args)
@@ -643,15 +647,103 @@ void ConfigureEngine(asIScriptEngine *engine, const nlohmann::json &config)
 	RegisterScriptPreregGlobalProperties(engine, config);
 }
 
-std::string dumpBytecode(asIScriptFunction *func)
+int getPropertyIndexByOffset(asIObjectType *type, int offset)
 {
-	std::string dump;
+	for (unsigned int i = 0; i < type->GetPropertyCount(); ++i)
+	{
+		int propOffset;
+		type->GetProperty(i,
+						  nullptr,
+						  nullptr,
+						  nullptr,
+						  nullptr,
+						  &propOffset);
+
+		if (propOffset == offset)
+		{
+			return static_cast<int>(i);
+		}
+	}
+	return -1;
+}
+
+struct CharacterEscaper
+{
+	template <typename FindResultT>
+	std::string operator()(const FindResultT &match) const
+	{
+		// Param is sequence of unprintable chars, escape them one by one
+		std::string seq;
+		for (const auto &it : match)
+		{
+			if (it == '\n')
+			{
+				seq += "\\n";
+			}
+			else
+			{
+				seq += it;
+			}
+		}
+		return seq;
+	}
+};
+
+std::string escapeString(const std::string &value)
+{
+	std::string result = value;
+	boost::find_format_all(result, boost::token_finder(!boost::is_print()), CharacterEscaper());
+	return result;
+}
+
+std::string dumpBytecode(asIScriptFunction *func, std::string linePrefix = "\t\t")
+{
+	std::vector<std::pair<int, std::string>> lines;
+	std::unordered_set<int> jumpDests;
+	std::unordered_set<int> jumpSrcs;
 	asCScriptFunction *function = static_cast<asCScriptFunction *>(func);
 
 	asCScriptEngine *engine = static_cast<asCScriptEngine *>(function->GetEngine());
 	
-	asUINT length;
+	asUINT length = 0;
 	asDWORD *code = function->GetByteCode(&length);
+
+	if (!code)
+	{
+		std::string type = "{no bytecode}";
+
+		// #todo-csasm: Enhanced no-code type detection
+		switch (function->GetFuncType())
+		{
+		case asFUNC_DUMMY:
+			type = "{dummy}";
+			break;
+		case asFUNC_SYSTEM:
+			type = "{system}";
+			break;
+		case asFUNC_SCRIPT:
+			type = "{script}";
+			break;
+		case asFUNC_INTERFACE:
+			type = "{interface}";
+			break;
+		case asFUNC_VIRTUAL:
+			type = "{virtual}";
+			break;
+		case asFUNC_FUNCDEF:
+			type = "{funcdef}";
+			break;
+		case asFUNC_IMPORTED:
+			type = "{imported}";
+			break;
+		case asFUNC_DELEGATE:
+			type = "{delegate}";
+			break;
+		}
+
+		return linePrefix + type + "\n";
+	}
+
 	for (uint32_t position = 0; position < length; )
 	{
 		std::string disas = "UNK";
@@ -659,6 +751,8 @@ std::string dumpBytecode(asIScriptFunction *func)
 		// Read opcode
 		asDWORD *inst = code + position;
 		asEBCInstr op = static_cast<asEBCInstr>(*reinterpret_cast<asBYTE *>(inst));
+		uint32_t next = position + asBCTypeSize[asBCInfo[op].type];
+
 		const char *mnem = asBCInfo[op].name;
 		switch (asBCInfo[op].type)
 		{
@@ -675,7 +769,10 @@ std::string dumpBytecode(asIScriptFunction *func)
 				case asBC_STR:
 					{
 						const auto &str = engine->GetConstantString(arg0);
-						disas = fmtString("%-8s %d (%d:\"%s\")", mnem, arg0, str.GetLength(), str.AddressOf());
+						disas = fmtString("%-8s %d (%d:\"%s\")", mnem,
+										  arg0,
+										  str.GetLength(),
+										  escapeString(str.AddressOf()).c_str());
 					}
 					break;
 				default:
@@ -759,7 +856,7 @@ std::string dumpBytecode(asIScriptFunction *func)
 									  arg0, reinterpret_cast<int &>(arg0), reinterpret_cast<float &>(arg0));
 					break;
 				case asBC_TYPEID:
-					disas = fmtString("%-8s 0x%x (decl:%s)", mnem,
+					disas = fmtString("%-8s 0x%x (type:%s)", mnem,
 									  arg0, engine->GetTypeDeclaration(reinterpret_cast<int &>(arg0)));
 					break;
 				case asBC_PGA: // global vars
@@ -796,7 +893,21 @@ std::string dumpBytecode(asIScriptFunction *func)
 					}
 					break;
 				case asBC_REFCPY:
-					disas = fmtString("%-8s 0x%x", mnem, arg0);
+					{
+						asIObjectType *type = reinterpret_cast<asIObjectType *>(arg0);
+						std::string ident;
+						if (type->GetTypeId() != -1)
+						{
+							ident = engine->GetTypeDeclaration(type->GetTypeId(), true);
+						}
+						else
+						{
+							ident = type->GetName();
+						}
+						disas = fmtString("%-8s 0x%x (type:%s)", mnem,
+										  static_cast<uint32_t>(arg0),
+										  ident.c_str());
+					}
 					break;
 				case asBC_JMP:
 				case asBC_JZ:
@@ -807,9 +918,14 @@ std::string dumpBytecode(asIScriptFunction *func)
 				case asBC_JLowNZ:
 				case asBC_JNS:
 				case asBC_JNP:
-					disas = fmtString("%-8s %+d (d:%x)", mnem,
-									  reinterpret_cast<int &>(arg0),
-									  position + reinterpret_cast<int &>(arg0));
+					{
+						uint32_t target = next + reinterpret_cast<int &>(arg0);
+						disas = fmtString("%-8s %+d (d:%x)", mnem,
+										  reinterpret_cast<int &>(arg0),
+										  target);
+						jumpSrcs.emplace(position);
+						jumpDests.emplace(target);
+					}
 					break;
 				default:
 					disas = fmtString("%-8s %d", mnem, reinterpret_cast<int &>(arg0));
@@ -832,14 +948,23 @@ std::string dumpBytecode(asIScriptFunction *func)
 				uint64_t arg1 = asBC_QWORDARG(inst);
 				switch (op)
 				{
-				case asBC_RefCpyV:
-				case asBC_FREE:
+				case asBC_RefCpyV: // 64-bit
+				case asBC_FREE:    // 64-bit
 					{
 						asIObjectType *type = reinterpret_cast<asIObjectType *>(arg1);
+						std::string ident;
+						if (type->GetTypeId() != -1)
+						{
+							ident = engine->GetTypeDeclaration(type->GetTypeId(), true);
+						}
+						else
+						{
+							ident = type->GetName();
+						}
 						disas = fmtString("%-8s v%d, 0x%x (type:%s)", mnem,
 										  reinterpret_cast<int16_t &>(arg0),
 										  static_cast<uint32_t>(arg1),
-										  type->GetName());
+										  ident.c_str());
 					}
 					break;
 				default:
@@ -863,7 +988,7 @@ std::string dumpBytecode(asIScriptFunction *func)
 				case asBC_ALLOC:
 					{
 						asIObjectType *type = reinterpret_cast<asIObjectType *>(arg0);
-						asIScriptFunction *func = engine->GetFunctionById(asBC_WORDARG0(inst));
+						asIScriptFunction *func = engine->GetFunctionById(arg1);
 						disas = fmtString("%-8s 0x%x, %d (type:%s, %s)", mnem,
 										  arg0,
 										  reinterpret_cast<int &>(arg1),
@@ -929,7 +1054,6 @@ std::string dumpBytecode(asIScriptFunction *func)
 			break;
 		case asBCTYPE_rW_DW_ARG: // word src, dword imm
 		case asBCTYPE_wW_DW_ARG: // word dst, dword imm
-		case asBCTYPE_W_DW_ARG: // word imm, dword imm
 			{
 				uint16_t arg0 = asBC_WORDARG0(inst);
 				uint32_t arg1 = asBC_DWORDARG(inst);
@@ -969,8 +1093,62 @@ std::string dumpBytecode(asIScriptFunction *func)
 										  prop->name.AddressOf());
 					}
 					break;
+				case asBC_RefCpyV:
+				case asBC_FREE:
+					{
+						asIObjectType *type = reinterpret_cast<asIObjectType *>(arg1);
+						std::string ident;
+						if (type->GetTypeId() != -1)
+						{
+							ident = engine->GetTypeDeclaration(type->GetTypeId(), true);
+						}
+						else
+						{
+							ident = type->GetName();
+						}
+						disas = fmtString("%-8s v%d, 0x%x (type:%s)", mnem,
+										  reinterpret_cast<int16_t &>(arg0),
+										  static_cast<uint32_t>(arg1),
+										  ident.c_str());
+					}
+					break;
 				default:
 					disas = fmtString("%-8s v%d, %d", mnem,
+									  reinterpret_cast<int16_t &>(arg0),
+									  reinterpret_cast<int &>(arg1));
+					break;
+				}
+			}
+			break;
+		case asBCTYPE_W_DW_ARG: // word imm, dword imm
+			{
+				uint16_t arg0 = asBC_WORDARG0(inst);
+				uint32_t arg1 = asBC_DWORDARG(inst);
+
+				switch (op)
+				{
+				case asBC_COPY:
+					disas = fmtString("%-8s %d, %d (type:%s)", mnem,
+									  arg0,
+									  engine->GetTypeDeclaration(reinterpret_cast<int &>(arg1)));
+					break;
+				case asBC_ADDSi:
+				case asBC_LoadThisR:
+					{
+						int typeId = reinterpret_cast<int &>(arg1);
+						asIObjectType *type = engine->GetObjectTypeById(typeId);
+						int propIndex = getPropertyIndexByOffset(type, arg0);
+						std::string typeDecl = engine->GetTypeDeclaration(typeId);
+						std::string propDecl = type->GetPropertyDeclaration(propIndex, true);
+						disas = fmtString("%-8s %d, %d (type:%s) (prop:%s)", mnem,
+										  arg0,
+										  typeId,
+										  typeDecl.c_str(),
+										  propDecl.c_str());
+					}
+					break;
+				default:
+					disas = fmtString("%-8s %d, %d", mnem,
 									  reinterpret_cast<int16_t &>(arg0),
 									  reinterpret_cast<int &>(arg1));
 					break;
@@ -994,14 +1172,47 @@ std::string dumpBytecode(asIScriptFunction *func)
 			__debugbreak();
 			break;
 		}
-		dump.append(fmtString("\t\t%04x: %s\n", position, disas.c_str()));
-
-		position += asBCTypeSize[asBCInfo[op].type];
+		lines.emplace_back(position, disas);
+		position = next;
 	}
+
+	// Build final result
+	std::string dump;
+	for (const auto &line : lines)
+	{
+		// Dump raw operation bytes
+		bool opWrite = true;
+		std::string opByteText = "";
+		if (opWrite)
+		{
+			asDWORD *inst = code + line.first;
+			asEBCInstr op = static_cast<asEBCInstr>(*reinterpret_cast<asBYTE *>(inst));
+			const asSBCInfo& info = asBCInfo[op];
+			int size = asBCTypeSize[info.type];
+			for (int i = 0; i < size; ++i)
+			{
+				if (i > 0)
+				{
+					opByteText.append(" ");
+				}
+				opByteText.append(fmtString("%08x", inst[i]));
+			}
+			opByteText = fmtString(" %-32s; ", opByteText.c_str());
+		}
+
+		dump.append(fmtString("%s%04x:%s%s%s%s\n",
+							  linePrefix.c_str(),
+							  line.first,
+							  jumpSrcs.find(line.first) != jumpSrcs.end() ? "<" : " ",
+							  jumpDests.find(line.first) != jumpDests.end() ? ">" : " ",
+							  opByteText.c_str(),
+							  line.second.c_str()));
+	}
+
 	return dump;
 }
 
-std::string DumpModule(asIScriptModule *module)
+std::string dumpModule(asIScriptModule *module)
 {
 	// Dump all information in the module
 	std::string dump = "";
@@ -1055,11 +1266,32 @@ std::string DumpModule(asIScriptModule *module)
 	{
 		asIObjectType *type = module->GetObjectTypeByIndex(i);
 		dump.append(fmtString("\t%s %d %08x\n", type->GetName(), type->GetSize(), type->GetFlags()));
+		
 		// #todo-csasm: Advanced object type dumping
+		
 		dump.append(fmtString("\t\tproperties: %u\n", type->GetPropertyCount()));
 		for (unsigned int j = 0; j < type->GetPropertyCount(); ++j)
 		{
 			dump.append(fmtString("\t\t\t%s\n", type->GetPropertyDeclaration(j)));
+		}
+
+		dump.append(fmtString("\t\tbehaviours: %u\n", type->GetBehaviourCount()));
+		for (unsigned int j = 0; j < type->GetBehaviourCount(); ++j)
+		{
+			asEBehaviours behaviour;
+			asIScriptFunction *func = type->GetBehaviourByIndex(j, &behaviour);
+			dump.append(fmtString("\t\t\t%s %u:\n", func->GetDeclaration(true, true, true), behaviour));
+			dump.append(dumpBytecode(func, "\t\t\t\t"));
+		}
+
+		dump.append(fmtString("\t\tmethods: %u\n", type->GetMethodCount()));
+		for (unsigned int j = 0; j < type->GetMethodCount(); ++j)
+		{
+			asIScriptFunction *func = type->GetMethodByIndex(j, false);
+			dump.append(fmtString("\t\t\t%s%s:\n",
+								  func->GetDeclaration(true, true, true),
+								  func->GetFuncType() == asFUNC_VIRTUAL ? " { virtual }" : ""));
+			dump.append(dumpBytecode(func, "\t\t\t\t"));
 		}
 	}
 
@@ -1069,6 +1301,13 @@ std::string DumpModule(asIScriptModule *module)
 	{
 		// #todo-csasm: Dump global variables
 		dump.append(fmtString("\t%s\n", module->GetGlobalVarDeclaration(i, true)));
+
+		asIScriptFunction *initFunc = static_cast<asCModule *>(module)->scriptGlobals.Get(i)->GetInitFunc();
+		if (initFunc)
+		{
+			dump.append("\t\tinit:\n");
+			dump.append(dumpBytecode(initFunc, "\t\t\t"));
+		}
 	}
 
 	// Imported functions
@@ -1091,7 +1330,7 @@ std::string DumpModule(asIScriptModule *module)
 							  func->GetDeclaration(true, true, true)));
 		dump.append(dumpBytecode(func));
 	}
-
+	
 	return dump;
 }
 
@@ -1118,7 +1357,7 @@ int main(int argc, char **argv)
 
 	AsfModuleTracker tracker(engine, argv[1]);
 	AsfModule *mainModule = tracker.getModule(argv[3]);
-	std::cout << DumpModule(mainModule->getScriptModule());
+	std::cout << dumpModule(mainModule->getScriptModule());
 
 	resetConsoleCodePage();
 }
